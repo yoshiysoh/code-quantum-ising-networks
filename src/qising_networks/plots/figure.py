@@ -36,61 +36,149 @@ def journal_labels(letters: str) -> list[str]:
     return [c.lower() for c in letters]
 
 
-# ── Panel-letter y-axis alignment ─────────────────────────────────────────
+# ── Panel-letter placement ────────────────────────────────────────────────
+def _rows_of(boxes, tol: float):
+    """Group indices of window bboxes into rows by overlapping vertical span."""
+    order = sorted(range(len(boxes)), key=lambda i: -boxes[i].y1)
+    rows: list[list[int]] = []
+    for i in order:
+        for row in rows:
+            r0 = min(boxes[j].y0 for j in row)
+            r1 = max(boxes[j].y1 for j in row)
+            if min(r1, boxes[i].y1) - max(r0, boxes[i].y0) > tol:
+                row.append(i)
+                break
+        else:
+            rows.append([i])
+    return rows
+
+
 def align_panel_labels_to_yaxis(
     fig,
     axes,
     labels,
     *,
-    y: float = 1.04,
+    y: float | None = None,
+    gap_pt: float | None = None,
     fontsize: float | None = None,
     bold: bool | None = None,
+    italic: bool | None = None,
     freeze_layout: bool = True,
+    max_iter: int = 6,
 ):
-    """Place panel-letter labels flush with each axis's y-axis.
+    """Place panel letters above the top-left corner of each axes frame.
 
-    `labels` is any sequence of strings, such as a plain str or the list
-    from journal_labels().
+    Rule (python.md § Figure making): the letter's left edge is flush with
+    the left edge of the axes frame, and its bottom sits above every other
+    artist of its row (titles, top tick labels, colour bars, outside
+    legends), so a straight horizontal cut across the top of the row
+    removes the letter without cutting panel ink. Letters of one row share
+    one y in figure coordinates; letters of one column share one x when
+    their frames do.
 
-    fontsize/bold default to LABEL_FONT/LABEL_BOLD.
+    Rows are the labelled axes whose frames overlap vertically; every axes
+    of the figure that overlaps a row vertically (colour bars, unlabelled
+    panels) counts toward that row's top. `gap_pt` is the clearance between
+    that top and the letter's bottom (default 0.2 x the label font size).
+    `y` is accepted for backward compatibility and ignored.
 
-    Creates a Text artist at axes-fraction (0, y) for each axis, forces a
-    draw to get a renderer, then snaps each label's x-position to the left
-    edge of that axis's y-axis tight bbox. If freeze_layout, forces a
-    second draw and disables constrained_layout afterward so the final
-    savefig() can't re-shuffle axis positions and undo the alignment.
+    `labels` is any sequence of strings (a plain str works, as does
+    journal_labels() output such as "(a)"). fontsize/bold default to the current
+    LABEL_FONT/LABEL_BOLD, read at call time; italic defaults to False.
+
+    constrained_layout makes room for the letters; since moving them
+    changes the layout, placement is iterated until it moves < 0.1 pt.
+    If freeze_layout, constrained_layout is then disabled so savefig()
+    cannot reshuffle the axes. Raises if a letter still sits below the top
+    of another artist of its row.
     """
+    from matplotlib.transforms import ScaledTranslation
+
     fontsize = LABEL_FONT if fontsize is None else fontsize
     bold = LABEL_BOLD if bold is None else bold
+    italic = False if italic is None else italic
+    gap_pt = 0.2 * fontsize if gap_pt is None else gap_pt
     axes_flat = list(np.ravel(axes))
+    labels = list(labels)
+    if len(labels) != len(axes_flat):
+        raise ValueError(f"{len(axes_flat)} axes but {len(labels)} labels")
+
+    offsets = [0.0] * len(axes_flat)  # points above the frame top
     panel_artists = []
-    for ax, label in zip(axes_flat, labels, strict=True):
+    for ax, label in zip(axes_flat, labels):
         pt = ax.text(
             0,
-            y,
+            1,
             label,
-            transform=ax.transAxes,
+            transform=ax.transAxes
+            + ScaledTranslation(0, 0, fig.dpi_scale_trans),
             fontfamily="Helvetica",
             fontweight="bold" if bold else "normal",
+            fontstyle="italic" if italic else "normal",
             fontsize=fontsize,
             va="bottom",
             ha="left",
         )
         panel_artists.append(pt)
+    own = set(map(id, panel_artists))
+
+    def _row_tops(renderer):
+        frames = [ax.get_window_extent(renderer) for ax in axes_flat]
+        rows = _rows_of(frames, tol=1.0)
+        tops = [0.0] * len(axes_flat)
+        for row in rows:
+            r0 = min(frames[j].y0 for j in row)
+            r1 = max(frames[j].y1 for j in row)
+            top = r1
+            for other in fig.get_axes():
+                if not other.get_visible():
+                    continue
+                fr = other.get_window_extent(renderer)
+                if min(r1, fr.y1) - max(r0, fr.y0) <= 1.0:
+                    continue
+                extra = [
+                    a
+                    for a in other.get_default_bbox_extra_artists()
+                    if id(a) not in own
+                ]
+                bb = other.get_tightbbox(renderer, bbox_extra_artists=extra)
+                if bb is not None:
+                    top = max(top, bb.y1)
+            for j in row:
+                tops[j] = top
+        return frames, tops
+
+    px_per_pt = fig.dpi / 72
+    for _ in range(max_iter):
+        fig.savefig(io.BytesIO(), format="png")
+        renderer = fig.canvas.get_renderer()
+        frames, tops = _row_tops(renderer)
+        new = [
+            (top - fr.y1) / px_per_pt + gap_pt for fr, top in zip(frames, tops)
+        ]
+        moved = max(abs(a - b) for a, b in zip(new, offsets))
+        offsets = new
+        for ax, pt, off in zip(axes_flat, panel_artists, offsets):
+            pt.set_transform(
+                ax.transAxes
+                + ScaledTranslation(0, off / 72, fig.dpi_scale_trans)
+            )
+        if moved < 0.1:
+            break
 
     fig.savefig(io.BytesIO(), format="png")
-    renderer = fig.canvas.get_renderer()
-    for ax, pt in zip(axes_flat, panel_artists, strict=True):
-        yax_bb = ax.yaxis.get_tightbbox(renderer)
-        if yax_bb is None:
-            yax_bb = ax.get_tightbbox(renderer)
-        ax_win = ax.get_window_extent(renderer)
-        pt.set_position(((yax_bb.x0 - ax_win.x0) / ax_win.width, y))
-
     if freeze_layout:
-        fig.savefig(io.BytesIO(), format="png")
         fig.set_constrained_layout(False)
 
+    renderer = fig.canvas.get_renderer()
+    frames, tops = _row_tops(renderer)
+    for pt, top, label in zip(panel_artists, tops, labels):
+        bottom = pt.get_window_extent(renderer).y0
+        if bottom < top - 0.5:
+            raise RuntimeError(
+                f"panel label {label!r} sits {(top - bottom) / px_per_pt:.2f} pt "
+                "below the top of its row; add top margin"
+            )
     return panel_artists
 
 

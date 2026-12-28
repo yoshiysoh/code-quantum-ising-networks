@@ -18,6 +18,9 @@ import colorcet as cc
 import matplotlib
 
 matplotlib.use("Agg")
+# House style from the repo root, by path (python.md § matplotlibrc),
+# before qising_networks.plots.figure adjusts it at import.
+matplotlib.rc_file(Path(__file__).resolve().parents[1] / "matplotlibrc")
 import matplotlib.colors as mcolors
 import matplotlib.pyplot as plt
 import numpy as np
